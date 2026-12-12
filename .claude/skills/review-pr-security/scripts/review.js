@@ -334,7 +334,7 @@ function checkConfig(file, change, flag) {
   flag('agent-config', isNew ? 'block' : 'warn', file.oldPath === null ? change : `${change} from ${file.oldPath}`, 'this file can change how an AI tool, an editor or git treats the repository once it is checked out');
 }
 
-function checkFile(file, flags) {
+function checkFile(file, flags, finalLines) {
   const flag = (id, severity, evidence, why) => flags.push({ id, severity, file: visible(file.path), evidence: clip(evidence), why });
   const baseName = (filePath) => filePath.slice(filePath.lastIndexOf('/') + 1).toLowerCase();
   const name = baseName(file.path);
@@ -360,7 +360,10 @@ function checkFile(file, flags) {
   if (file.headBlob !== null && (name === 'package-lock.json' || name === 'npm-shrinkwrap.json')) checkLockfile(manifest, flag);
   const lines = addedLines(file);
   if (lines === null) flag('binary-file', 'warn', change, 'git treats this file as binary, so its content was not scanned and cannot be read as text');
-  else scanLines(lines, (line) => ({ file: visible(file.path), line }), flags);
+  else {
+    scanLines(lines, (line) => ({ file: visible(file.path), line }), flags);
+    for (const l of lines) finalLines.add(l.text);
+  }
 }
 
 // The hidden-character and reviewer-text checks over text that is not a file: [source, text] pairs.
@@ -368,6 +371,28 @@ function scanTexts(texts, flags) {
   for (const [source, text] of texts) {
     const lines = String(text || '').split('\n').map((line) => ({ text: line }));
     scanLines(lines, () => ({ file: null, source }), flags);
+  }
+}
+
+// The hidden-character and reviewer-text checks over the lines each commit added. Why: a commit can add text that a
+// later commit takes out, so the final diff no longer shows it, and step 2 still has the agent read every commit.
+// A line the final diff also adds is skipped: checkFile already scanned it. Read by commit id, one `git show` a
+// commit, so no file name reaches a command line and no output has to be split between commits.
+function scanCommits(commits, finalLines, flags) {
+  for (const commit of commits) {
+    // Why: `remerge` shows what a merge itself changed. git does not redo a merge of more than two parents, so
+    // those are read against their first parent. See touchedThenReverted.
+    const merges = commit.parentCount > 2 ? '--diff-merges=first-parent' : '--diff-merges=remerge';
+    const patch = git(['show', '--format=', '--patch', '-U0', '--inter-hunk-context=0', '--no-ext-diff', '--no-textconv', '--no-color',
+      '--no-renames', '--no-show-signature', '--ignore-submodules=none', merges, commit.sha]);
+    const lines = [];
+    let inHunk = false;
+    for (const text of patch.split('\n')) {
+      if (text.startsWith('diff ')) inHunk = false;
+      else if (text.startsWith('@@')) inHunk = true;
+      else if (inHunk && text.startsWith('+') && !finalLines.has(text.slice(1))) lines.push({ text: text.slice(1) });
+    }
+    scanLines(lines, () => ({ file: null, source: `commit-diff:${commit.sha.slice(0, 7)}` }), flags);
   }
 }
 
@@ -379,7 +404,7 @@ function listCommits(range) {
   for (let i = 0; i + 1 < tokens.length; i += 5) {
     const [sha, parents, author, date, message] = tokens.slice(i, i + 5);
     if (!SHA.test(sha) || message === undefined) throw new Error('The commit list of the PR could not be read.');
-    commits.push({ sha, author: clip(author, 100), date, subject: clip(firstLine(message), 120), merge: parents.includes(' '), message });
+    commits.push({ sha, author: clip(author, 100), date, subject: clip(firstLine(message), 120), merge: parents.includes(' '), parentCount: parents.split(' ').filter(Boolean).length, message });
   }
   return commits;
 }
@@ -458,7 +483,9 @@ function collect(pr) {
   const commits = listCommits(`${mergeBase}..${head}`);
 
   const flags = [];
-  for (const file of files) checkFile(file, flags);
+  const finalLines = new Set();
+  for (const file of files) checkFile(file, flags, finalLines);
+  scanCommits(commits, finalLines, flags);
   scanTexts([['pr-title', pr.title], ['pr-body', pr.body], ...commits.map((c) => [`commit:${c.sha.slice(0, 7)}`, c.message])], flags);
   flags.sort((a, b) => (a.severity === 'block' ? 0 : 1) - (b.severity === 'block' ? 0 : 1));
   // Listed only: the head a force-push replaced is not fetched or read.
@@ -493,7 +520,7 @@ function collect(pr) {
       afterApproval: afterApproval(pr.reviews, head, commits),
       touchedThenReverted: touchedThenReverted(mergeBase, head, files)
     },
-    commits: commits.map(({ message, ...rest }) => rest),
+    commits: commits.map(({ message, parentCount, ...rest }) => rest),
     files: files.map((f) => ({ ...f, path: visible(f.path), oldPath: f.oldPath && visible(f.oldPath) }))
   };
 }
